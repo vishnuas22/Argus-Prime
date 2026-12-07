@@ -273,6 +273,8 @@ class TestSplitT16Temporal(unittest.TestCase):
             (WS / "deepfake" / "bench" / "split_t16_temporal.py").resolve(),
             (WS / "deepfake" / "scripts" /
              "exam_split_stage0_t16.py").resolve(),
+            (WS / "deepfake" / "scripts" /
+             "diag_t16_crossfps.py").resolve(),
             (WS / "tests" / "test_split_t16_temporal.py").resolve(),
         }
         roots = [WS / "deepfake", WS / "web"]

@@ -45,6 +45,12 @@ from schemas import HYPOTHESES  # noqa: E402
 sys.path.insert(0, str(Path(__file__).parent))
 from metrics import auc, eer, brier, abstention_rate, mean_ms  # noqa: E402
 from report import render_report  # noqa: E402
+from verdict_integrity import (  # noqa: E402
+    AlphaError,
+    instrument_failures,
+    suppress_verdict,
+    validate_alpha,
+)
 
 LADDER = {
     "clean": None,
@@ -88,7 +94,7 @@ def collect(paths: list, limit: int):
     return out[:limit]
 
 
-def run_image(modules, estimator, pil: Image.Image, spec, artifact_root: Path, vid: str, tmp_root: Path, stacker_clfs=None, original_raw: bytes | None = None, return_extras: bool = False):
+def run_image(modules, estimator, pil: Image.Image, spec, artifact_root: Path, vid: str, tmp_root: Path, stacker_clfs=None, original_raw: bytes | None = None, return_extras: bool = False, enforce_integrity: bool = False):
     img = apply_variant(pil, spec)
     raw = encode(img, spec)
     sha = hashlib.sha256(raw).hexdigest()[:16]
@@ -125,11 +131,19 @@ def run_image(modules, estimator, pil: Image.Image, spec, artifact_root: Path, v
     k = None
     if not tags:
         core, ranking, contradictions, unavailable, k = fuse(outputs, d)
+        failures = []
+        if enforce_integrity:
+            failures = instrument_failures(
+                outputs, [m.module_id for m in modules])
+            core = suppress_verdict(core, failures)
         row["p_real"] = core.probabilities.get("camera_original")
         row["abstained"] = bool(core.abstained)
         row["trust"] = core.trust_score
         row["risk"] = core.risk_score
         row["conflict"] = k
+        if enforce_integrity:
+            row["insufficient_evidence"] = failures
+            row["verdict_suppressed"] = bool(failures)
     for tag in tags:
         rec = stacker_clfs[tag]
         judge = StackerJudge(rec["clf"], d.evidence_capacity, module_ids=rec["module_ids"],
@@ -147,12 +161,19 @@ def run_image(modules, estimator, pil: Image.Image, spec, artifact_root: Path, v
         finally:
             if prev_conformal is not None:
                 fusion.conformal_set = prev_conformal
+        failures = []
+        if enforce_integrity:
+            failures = instrument_failures(outputs, rec.get("module_ids") or [])
+            core = suppress_verdict(core, failures)
         row[f"p_real_{tag}"] = core.probabilities.get("camera_original")
         row[f"abstained_{tag}"] = bool(core.abstained)
         row[f"trust_{tag}"] = core.trust_score
         row[f"risk_{tag}"] = core.risk_score
         row[f"conflict_{tag}"] = k
         row[f"out_of_conflict_{tag}"] = bool(getattr(judge, "out_of_conflict", False))
+        if enforce_integrity:
+            row[f"insufficient_evidence_{tag}"] = failures
+            row[f"verdict_suppressed_{tag}"] = bool(failures)
         if len(tags) == 1:  # legacy single-stacker column names
             row["p_real"] = row[f"p_real_{tag}"]
             row["abstained"] = row[f"abstained_{tag}"]
@@ -160,11 +181,21 @@ def run_image(modules, estimator, pil: Image.Image, spec, artifact_root: Path, v
             row["risk"] = row[f"risk_{tag}"]
             row["conflict"] = k
             row["out_of_conflict"] = row[f"out_of_conflict_{tag}"]
+            if enforce_integrity:
+                row["insufficient_evidence"] = failures
+                row["verdict_suppressed"] = bool(failures)
     shutil.rmtree(adir, ignore_errors=True)
     if return_extras:    # Phase 3 recovery ladder context (§5.5, default OFF)
         return row, {"outputs": outputs, "d": d, "survivors": survivors,
                      "core": core, "judge": judge, "k": k}
     return row
+
+
+def _alpha_arg(value):
+    try:
+        return validate_alpha(value, source="--alpha")
+    except AlphaError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def main():
@@ -174,7 +205,7 @@ def main():
     ap.add_argument("--out", default=str(WS / "artifacts/p0_baseline"))
     ap.add_argument("--limit", type=int, default=150, help="per class per variant")
     ap.add_argument("--no-ladder", action="store_true")
-    ap.add_argument("--alpha", default=None, type=float, metavar="A",
+    ap.add_argument("--alpha", default=None, type=_alpha_arg, metavar="A",
                     help="abstention policy: conformal alpha (default = vendored 0.10; "
                          "higher A commits more, e.g. 0.3 commits at top-prob>=0.70)")
     ap.add_argument("--channels", default=None, metavar="SPEC",
@@ -225,6 +256,12 @@ def main():
         tag = spath.parent.name or spath.stem
         meta_p = spath.with_name("stacker_meta.json")
         meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+        try:
+            meta_alpha = validate_alpha(
+                meta.get("conformal_alpha"),
+                source=f"{spath.name} conformal_alpha")
+        except AlphaError as e:
+            raise SystemExit(str(e)) from None
         stacker_clfs[tag] = {"clf": joblib.load(spath),
                              "module_ids": meta.get("module_ids"),
                              "feature_names": meta.get("feature_names"),
@@ -232,7 +269,7 @@ def main():
                              # B3: per-artifact conformal alpha; an explicit
                              # harness --alpha always wins over the meta value
                              "alpha": (None if args.alpha is not None
-                                       else meta.get("conformal_alpha"))}
+                                       else meta_alpha)}
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

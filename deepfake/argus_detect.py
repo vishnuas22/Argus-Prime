@@ -30,6 +30,12 @@ apply_offline_policy()
 WS = Path(os.environ.get("ARGUS_ROOT") or Path(__file__).resolve().parents[1])
 sys.path.insert(0, str(WS / "deepfake" / "bench"))
 sys.path.insert(0, str(WS / "integrations" / "Argus_Master" / "backend"))
+# Source code travels with this file even when ARGUS_ROOT relocates artifacts.
+_SOURCE_BENCH = Path(__file__).resolve().parent / "bench"
+if str(_SOURCE_BENCH) not in sys.path:
+    sys.path.insert(0, str(_SOURCE_BENCH))
+
+from verdict_integrity import AlphaError, validate_alpha  # noqa: E402
 
 # P0b config seam: every artifact pointer resolves through ARGUS_ARTIFACTS_DIR so
 # a fresh clone can boot off a bootstrapped bundle (`python deepfake/bootstrap.py`)
@@ -105,7 +111,8 @@ def detect_image(pil, stacker_clfs=None, original_raw: bytes | None = None):
     art = Path(tempfile.mkdtemp(prefix="argus_art_"))
     vid = hashlib.sha256(str(pil.size).encode()).hexdigest()[:12]
     row, extras = run_image(modules, estimator, pil, None, art, vid, tmp, stacker_clfs,
-                            original_raw=original_raw, return_extras=True)
+                            original_raw=original_raw, return_extras=True,
+                            enforce_integrity=True)
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.rmtree(art, ignore_errors=True)
@@ -117,12 +124,15 @@ def detect_image(pil, stacker_clfs=None, original_raw: bytes | None = None):
         "risk": row["risk"],
         "out_of_conflict": bool(row.get("out_of_conflict", False)),
         "module_evidence": {k: round(-v, 4) for k, v in module_scores.items()},
+        "insufficient_evidence": row.get("insufficient_evidence") or [],
+        "verdict_suppressed": bool(row.get("verdict_suppressed", False)),
     }
     # Phase 3 recovery ladder — flagged layer only (C-MECHB: top-level
     # p_fake_fused/abstained/trust/risk are never overwritten; §5.2)
     extras.update({"pil": pil, "modules": modules, "estimator": estimator,
                    "stacker_clfs": stacker_clfs or {},
-                   "original_raw": original_raw})
+                   "original_raw": original_raw,
+                   "enforce_integrity": True})
     import recovery as recovery_mod
     result["recovery"] = recovery_mod.run("image", result, extras)
     return result
@@ -141,6 +151,12 @@ def _image_stacker_clfs(alpha: float | None = None) -> dict:
     meta_p = STACKER.with_name("stacker_meta.json")
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
     eff = alpha if alpha is not None else USER_ALPHA
+    if eff is not None:
+        validate_alpha(eff, source="alpha")
+    meta_alpha = meta.get("conformal_alpha")
+    if meta_alpha is not None:
+        meta_alpha = validate_alpha(
+            meta_alpha, source="stacker_meta conformal_alpha")
     return {STACKER.parent.name: {
         "clf": joblib.load(STACKER),
         "module_ids": meta.get("module_ids"),
@@ -148,8 +164,7 @@ def _image_stacker_clfs(alpha: float | None = None) -> dict:
         "conflict_p99": meta.get("conflict_p99"),
         # B3: the bundle carries the stacker's own conformal alpha; an
         # explicit user alpha anywhere in this process wins over it
-        "alpha": None if eff is not None
-                 else meta.get("conformal_alpha")}}
+        "alpha": None if eff is not None else meta_alpha}}
 
 
 def _route_image_court(path: Path, k: int = 4, alpha: float | None = None) -> dict:
@@ -292,6 +307,11 @@ def _load_video_stacker_locked():
         _VID_STACKER_CACHE["loaded"] = True
 
 
+def _video_scored(p, vis):
+    """A video verdict needs both a numeric score and at least one voter."""
+    return p is not None and int((vis or {}).get("n_voting_identities") or 0) > 0
+
+
 def detect_video(path: Path, n_frames: int = 12, recovery_enabled: bool = True,
                  alpha: float | None = None) -> dict:
     """Identity-aware video route with an honest no-face fallback.
@@ -307,6 +327,8 @@ def detect_video(path: Path, n_frames: int = 12, recovery_enabled: bool = True,
         the no-face image court so the D-039 "form α wins on every sub-route"
         law holds by parameter instead of by mutating the USER_ALPHA global.
     """
+    if alpha is not None:
+        alpha = validate_alpha(alpha, source="alpha")
     sys.path.insert(0, str(WS / "deepfake" / "scripts"))
     from video_score import audio_channel, combined, visual_channel_bundle
     # Load the stacker FIRST: it pins the embedder recorded at train time
@@ -388,7 +410,7 @@ def detect_video(path: Path, n_frames: int = 12, recovery_enabled: bool = True,
     # Strip law (W4c): the scene block is featurizer-internal — the response
     # NEVER carries it, so the top-level schema is byte-stable across the flip.
     vis.pop("scene", None)
-    scored = p is not None
+    scored = _video_scored(p, vis)
     result = {
         "route": "video_face",
         "p_fake_video_combined": p,
@@ -416,6 +438,11 @@ def detect_video(path: Path, n_frames: int = 12, recovery_enabled: bool = True,
         "confidence_degraded": False,
         "visual": vis,
     }
+    if not scored:
+        result["insufficient_evidence"] = [
+            {"module": "video_identity_vote", "state": "no_votes",
+             "reason": "zero_voting_identities"}]
+        result["abstain_reason"] = "zero_voting_identities"
     if want_av:
         # W-AV (D-076): additive response block — the 6 AV features verbatim
         # (the exact values the stacker saw) + coverage transparency. Never
@@ -561,9 +588,16 @@ def detect_audio(path: Path, recovery_enabled: bool = True):
     return result
 
 
+def _alpha_arg(value):
+    try:
+        return validate_alpha(value, source="--alpha")
+    except AlphaError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--alpha", default=None, type=float, metavar="A",
+    ap.add_argument("--alpha", default=None, type=_alpha_arg, metavar="A",
                     help="abstention policy: conformal alpha (vendored default 0.10 "
                          "commits at top-prob>=0.90; e.g. 0.3 commits at >=0.70 with "
                          "AUC unchanged on modern exams — see memory D-028)")
@@ -588,6 +622,11 @@ def main() -> int:
         meta_p = STACKER.with_name("stacker_meta.json")
         meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
         meta_alpha = meta.get("conformal_alpha")
+        try:
+            meta_alpha = validate_alpha(
+                meta_alpha, source="stacker_meta conformal_alpha")
+        except AlphaError as e:
+            raise SystemExit(f"[court] {e}") from None
         stacker_clfs[STACKER.parent.name] = {
             "clf": joblib.load(STACKER),
             "module_ids": meta.get("module_ids"),

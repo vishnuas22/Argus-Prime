@@ -23,6 +23,13 @@ sys.path.insert(0, str(WS / "deepfake" / "bench"))
 sys.path.insert(0, str(WS / "deepfake" / "api"))
 sys.path.insert(0, str(WS / "integrations" / "Argus_Master" / "backend"))
 
+from verdict_integrity import (  # noqa: E402
+    AlphaError,
+    instrument_failures,
+    suppress_verdict,
+    validate_alpha,
+)
+
 import os
 os.environ["PATH"] = f"{WS/'tools'/'bin'}:{os.environ['PATH']}"
 
@@ -289,6 +296,72 @@ def install_threadsafe_alpha() -> bool:
     return install_conformal_shim(fusion)
 
 
+_BOOT_SELFTEST_CACHE = {}
+
+
+def _boot_selftest():
+    """Prove every required image instrument is usable before serving.
+
+    The pre-patch court could boot on a partial model cache and still commit a
+    confident verdict. This runs the REAL image path once on deterministic
+    noise; any non-benign instrument failure refuses startup.
+    """
+    from argus_detect import STACKER
+    modules = _state.get("modules") or []
+    try:
+        mtime = STACKER.stat().st_mtime
+    except OSError:
+        mtime = None
+    key = (str(STACKER), mtime, len(modules))
+    cached = _BOOT_SELFTEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    import numpy as np
+    from PIL import Image
+    from run_benchmark import run_image
+    art = Path(tempfile.mkdtemp(prefix="argus_selftest_art_"))
+    tmp = Path(tempfile.mkdtemp(prefix="argus_selftest_src_"))
+    try:
+        bundle = {STACKER.parent.name: {
+            "clf": _state["clf"],
+            "module_ids": _state.get("mids"),
+            "feature_names": _state.get("feature_names"),
+            "conflict_p99": _state.get("conflict_p99"),
+            "alpha": _state.get("conformal_alpha"),
+        }}
+        arr = np.random.default_rng(0).integers(
+            0, 256, (512, 512, 3), dtype=np.uint8)
+        pil = Image.fromarray(arr, "RGB")
+        row, _ = run_image(
+            modules, _state["estimator"], pil, None, art, "boot_selftest",
+            tmp, bundle, return_extras=True, enforce_integrity=True)
+        failures = row.get("insufficient_evidence") or []
+    except Exception as e:
+        raise SystemExit(
+            f"Argus cannot start: instrument self-test raised "
+            f"{type(e).__name__}\n"
+            f"  fix : python deepfake/bootstrap.py --verify\n"
+            f"  dev : ARGUS_ALLOW_HF_DOWNLOAD=1 (populate the HF cache)"
+        ) from None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(art, ignore_errors=True)
+
+    result = {"ok": not failures, "checked_at": time.time(),
+              "failures": failures, "n_modules": len(modules)}
+    if failures:
+        detail = ", ".join(
+            f"{f.get('module')} ({f.get('reason')})" for f in failures)
+        raise SystemExit(
+            f"Argus cannot start: instrument self-test failed: {detail}\n"
+            f"  fix : python deepfake/bootstrap.py --verify\n"
+            f"  dev : ARGUS_ALLOW_HF_DOWNLOAD=1 (populate the HF cache)"
+        )
+    _BOOT_SELFTEST_CACHE[key] = result
+    return result
+
+
 def init_court():
     """Preload stacker + channel modules once (meta-driven, matches CLI).
 
@@ -331,13 +404,19 @@ def init_court():
     mids = None
     feature_names = None
     conflict_p99 = None
+    _state["conformal_alpha"] = None
     meta = STACKER.parent / "stacker_meta.json"
     if meta.exists():
         meta_d = json.loads(meta.read_text())
         mids = meta_d.get("module_ids")
         feature_names = meta_d.get("feature_names")
         conflict_p99 = meta_d.get("conflict_p99")
-        _state["conformal_alpha"] = meta_d.get("conformal_alpha")  # B3
+        try:
+            _state["conformal_alpha"] = validate_alpha(
+                meta_d.get("conformal_alpha"),
+                source="stacker_meta conformal_alpha")  # B3
+        except AlphaError as e:
+            raise SystemExit(f"[court] {e}") from None
     modules, ids = build_modules()
     _state["modules"] = modules
     _state["ids"] = ids
@@ -358,6 +437,7 @@ def init_court():
     _state["feature_names"] = feature_names
     _state["conflict_p99"] = conflict_p99
     _state["estimator"] = DegradationEstimator()
+    _state["instrument_readiness"] = _boot_selftest()
     DB.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB)
     con.execute("""CREATE TABLE IF NOT EXISTS verdicts (
@@ -378,6 +458,8 @@ def init_court():
 
 def run_court(pil, alpha=None, original_raw: bytes | None = None):
     """Full court pass; returns verdict dict with per-module detail."""
+    if alpha is not None:
+        alpha = validate_alpha(alpha, source="alpha")
     import functools
     import hashlib
     import io
@@ -473,18 +555,24 @@ def run_court(pil, alpha=None, original_raw: bytes | None = None):
             core.conformal.alpha = float(effective_alpha)
         except (AttributeError, TypeError, ValueError):
             pass
+    failures = instrument_failures(outputs, _state.get("mids") or [])
+    core = suppress_verdict(core, failures)
     verdict = {"p_fake_fused": round(1.0 - core.probabilities["camera_original"], 4),
                "abstained": bool(core.abstained), "trust": core.trust_score,
                "risk": core.risk_score, "hypotheses": core.hypothesis_set,
                "out_of_conflict": bool(getattr(judge, "out_of_conflict", False)),
+               "insufficient_evidence": failures,
+               "verdict_suppressed": bool(failures),
                "modules": detail}
+    _state["last_insufficient_evidence"] = failures
+    _state["last_court_at"] = time.time()
     # Phase 3 recovery ladder (§5.3): flagged layer; extras already in scope.
     # Top-level verdict fields are NEVER mutated (C-MECHB) — recovery rides
     # alongside as verdict["recovery"]; needs_review stays a flagged HTTP 200.
     extras = {"outputs": outputs, "d": d, "survivors": survivors, "core": core,
               "judge": judge, "k": conflict_metric(survivors), "pil": pil,
               "modules": modules, "estimator": _state["estimator"],
-              "original_raw": original_raw,
+              "original_raw": original_raw, "enforce_integrity": True,
               "stacker_clfs": {STACKER.parent.name: {
                   "clf": _state["clf"], "module_ids": _state["mids"],
                   "feature_names": _state.get("feature_names"),
@@ -551,10 +639,11 @@ def health():
            "n_modules": len(_state.get("modules", []))}
     # TASK-A6: report the drain transition so an orchestrator sees
     # "draining" rather than a hard failure during rollout.
+    draining = False
     try:
         from drain import drain_state
         _d = drain_state()
-        out["status"] = "draining" if _d.draining else "ok"
+        draining = _d.draining
         out["drain"] = {"draining": _d.draining, "inflight": _d.inflight,
                         "timeout_s": _d.timeout}
     except Exception:
@@ -617,6 +706,22 @@ def health():
             out["benchmarks"] = json.loads(bm_path.read_text())
         except Exception as e:
             out["benchmarks_error"] = str(e)[:120]
+    required = list(_state.get("mids") or _state.get("ids") or [])
+    configured = list(_state.get("ids") or [])
+    missing = [m for m in required if m not in configured]
+    boot = _state.get("instrument_readiness") or {}
+    last_failures = _state.get("last_insufficient_evidence") or []
+    ready = not missing and bool(boot.get("ok")) and not last_failures
+    out["ready"] = ready
+    out["readiness"] = {
+        "scope": "boot+last-verdict",
+        "required_modules": required,
+        "configured_modules": configured,
+        "missing_modules": missing,
+        "boot_check": boot,
+        "last_verdict_failures": last_failures,
+    }
+    out["status"] = "draining" if draining else ("ok" if ready else "degraded")
     return out
 
 
@@ -689,6 +794,10 @@ def log_verdict(filename, kind, v, alpha):
 @app.post("/api/detect", dependencies=[Depends(require_key)])
 async def detect(request: Request, file: UploadFile = File(...), alpha: float = Form(None)):
     _rate_limit_or_429(request)
+    try:
+        alpha = validate_alpha(alpha, source="alpha")
+    except AlphaError as e:
+        raise HTTPException(422, str(e)) from None
     # Audit F6: refuse oversized BODIES before multipart buffering — a GB-scale
     # POST would spool entirely to disk before the parsed part-size check could
     # act. Slack covers multipart framing overhead.

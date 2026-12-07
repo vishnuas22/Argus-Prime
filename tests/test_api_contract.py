@@ -46,6 +46,8 @@ HEALTH_REQUIRED = {
     "auth": dict,
     "rate_limit": dict,
     "calibration": dict,
+    "ready": bool,
+    "readiness": dict,
 }
 
 DETECT_REQUIRED = {
@@ -89,6 +91,9 @@ def _client(monkeypatch):
         "calibrator": None,
         "threadsafe_alpha": False,
         "estimator": None,
+        "instrument_readiness": {
+            "ok": True, "checked_at": 0.0, "failures": [], "n_modules": 2},
+        "last_insufficient_evidence": [],
     })
 
     # Stub the expensive court call.
@@ -183,6 +188,61 @@ def test_detect_alpha_echo(monkeypatch):
     assert r.json()["alpha"] == 0.3
 
 
+@pytest.mark.parametrize("alpha", ["2.0", "-1", "0", "nan", "inf"])
+def test_detect_rejects_invalid_alpha(monkeypatch, alpha):
+    with _client(monkeypatch) as c:
+        r = c.post("/api/detect",
+                   files={"file": ("t.png", io.BytesIO(_PNG_1X1), "image/png")},
+                   data={"alpha": alpha})
+    assert r.status_code == 422, r.text
+    assert "0 < alpha < 1" in r.json()["detail"]
+
+
+def test_detect_alpha_valid_reaches_court(monkeypatch):
+    with _client(monkeypatch) as c:
+        r = c.post("/api/detect",
+                   files={"file": ("t.png", io.BytesIO(_PNG_1X1), "image/png")},
+                   data={"alpha": "0.2"})
+    assert r.status_code == 200, r.text
+    assert r.json()["alpha"] == 0.2
+
+
+def test_health_ready_when_state_is_clean(monkeypatch):
+    with _client(monkeypatch) as c:
+        body = c.get("/api/health").json()
+    assert body["ready"] is True
+    assert body["status"] == "ok"
+    assert body["readiness"]["scope"] == "boot+last-verdict"
+    assert body["readiness"]["missing_modules"] == []
+
+
+def test_health_degrades_on_last_verdict_failure(monkeypatch):
+    with _client(monkeypatch) as c:
+        import api.server as srv
+        srv._state["last_insufficient_evidence"] = [
+            {"module": "spectral_probe", "state": "unavailable",
+             "reason": "import_error"}]
+        body = c.get("/api/health").json()
+    assert body["ready"] is False
+    assert body["status"] == "degraded"
+    assert body["readiness"]["last_verdict_failures"]
+
+
+def test_health_degrades_on_boot_check_failure(monkeypatch):
+    with _client(monkeypatch) as c:
+        import api.server as srv
+        srv._state["instrument_readiness"] = {
+            "ok": False, "checked_at": 0.0,
+            "failures": [{"module": "spectral_probe",
+                          "state": "unavailable",
+                          "reason": "import_error"}],
+            "n_modules": 2}
+        body = c.get("/api/health").json()
+    assert body["ready"] is False
+    assert body["status"] == "degraded"
+    assert body["readiness"]["boot_check"]["ok"] is False
+
+
 def test_detect_rejects_empty_file(monkeypatch):
     with _client(monkeypatch) as c:
         r = c.post("/api/detect",
@@ -232,6 +292,9 @@ def test_auth_401_envelope(monkeypatch):
         "conformal_alpha": None, "mids": [], "clf": object(),
         "feature_names": [], "conflict_p99": None, "calibrator": None,
         "threadsafe_alpha": False, "estimator": None,
+        "instrument_readiness": {
+            "ok": True, "checked_at": 0.0, "failures": [], "n_modules": 0},
+        "last_insufficient_evidence": [],
     })
     from fastapi.testclient import TestClient
     srv.app.router.on_startup.clear()

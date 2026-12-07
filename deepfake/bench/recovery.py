@@ -259,7 +259,9 @@ def _r1_rescore(original, extras, steps) -> dict | None:
                 row, _ = run_image(modules, estimator, pil, spec, art,
                                    f"recovery_r1_{i}", tmp, stacker_clfs,
                                    original_raw=extras.get("original_raw"),
-                                   return_extras=True)
+                                   return_extras=True,
+                                   enforce_integrity=bool(
+                                       extras.get("enforce_integrity", False)))
             except Exception as e:
                 steps.append({"step": "R1", "name": name, "ok": False,
                               "detail": {"error": str(e)[:160]}})
@@ -293,6 +295,18 @@ def _r2_refuse(original, extras, steps) -> dict | None:
     if outputs is None or d is None or survivors is None:
         steps.append({"step": "R2", "name": "contradiction_aware_refuse",
                       "ok": False, "detail": {"error": "missing_extras"}})
+        return None
+    from verdict_integrity import instrument_failures
+    required = []
+    for _bundle in (extras.get("stacker_clfs") or {}).values():
+        if isinstance(_bundle, dict):
+            required.extend(_bundle.get("module_ids") or [])
+    failures = instrument_failures(outputs, list(dict.fromkeys(required)))
+    if failures:
+        steps.append({"step": "R2", "name": "contradiction_aware_refuse",
+                      "ok": False,
+                      "detail": {"error": "instrument_failures",
+                                 "failures": failures}})
         return None
     from fusion import (WeightedVotingJudge, build_contradictions,
                         conflict_metric, conformal_set, risk_score, trust_score)
@@ -525,8 +539,7 @@ def _reenter_video(path, n_frames, threshold=None) -> dict | None:
 
 def _v2_retrack(path, n_frames, steps) -> dict | None:
     res = _reenter_video(path, n_frames, threshold=VIDEO_YUNET_RETRY_THRESH)
-    ok = res is not None and (res.get("route") == "video_face"
-                              or not res.get("abstained"))
+    ok = res is not None and not res.get("abstained")
     steps.append({"step": "V2", "name": "yunet_retrack_045", "ok": bool(ok),
                   "detail": {"route": (res or {}).get("route"),
                              "abstained": (res or {}).get("abstained"),
@@ -597,11 +610,10 @@ def _ladder_video(trigger, original, extras) -> dict:
                                "abstained": False, "trust": res.get("trust"),
                                "risk": res.get("risk")})
     res = _v2_retrack(path, n_first or VIDEO_FRAME_BUDGET_RETRY, steps)
-    if res is not None and (res.get("route") == "video_face"
-                            or not res.get("abstained")):
+    if res is not None and not res.get("abstained"):
         return _recovered(trigger, steps, reasons, original,
                           {"p_fake_fused": res.get("p_fake_fused"),
-                           "abstained": bool(res.get("abstained")),
+                           "abstained": False,
                            "trust": res.get("trust"), "risk": res.get("risk")})
     # V4 no-face fallback legibility (never loosen caps)
     legible = {"route": original.get("route"),
